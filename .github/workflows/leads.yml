@@ -28,6 +28,8 @@ jobs:
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GOOGLE_ALERT_RSS_URLS: ${{ secrets.GOOGLE_ALERT_RSS_URLS }}
+          NRD_FEED_URLS: ${{ secrets.NRD_FEED_URLS }}
         run: python scraper.py
 
       - name: Save Seen Domains History
