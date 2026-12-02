@@ -16,7 +16,7 @@ TOKEN = os.environ["TELEGRAM_TOKEN"].strip()
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"].strip()
 SEEN_FILE = "seen_domains.txt"
 
-# Comma-separated Google Alert RSS feed URLs (optional)
+# Comma-separated Google Alert RSS/Atom feed URLs (optional)
 GOOGLE_ALERT_RSS_URLS = [
     u.strip()
     for u in os.environ.get("GOOGLE_ALERT_RSS_URLS", "").split(",")
