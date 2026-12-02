@@ -30,6 +30,8 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GOOGLE_ALERT_RSS_URLS: ${{ secrets.GOOGLE_ALERT_RSS_URLS }}
           NRD_FEED_URLS: ${{ secrets.NRD_FEED_URLS }}
+          NRD_KEYWORDS: "shop,store,wear,skin,glow,home,pet,fit,brew,coffee,tea,beauty,craft,studio,co"
+          MAX_CANDIDATES_PER_RUN: "1500"
         run: python scraper.py
 
       - name: Save Seen Domains History
