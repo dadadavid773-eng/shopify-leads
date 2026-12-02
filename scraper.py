@@ -144,18 +144,27 @@ def fetch_from_google_alert_rss():
 
         for elem in root_el.iter():
             tag = elem.tag.split("}")[-1].lower()
-            if tag in ("link", "title", "description", "summary", "content") and elem.text:
-                text = urllib.parse.unquote(elem.text)
-                if tag == "link" and text.startswith("http"):
-                    unwrapped = unwrap_alert_url(text)
+            if tag in ("link", "title", "description", "summary", "content"):
+                href = elem.attrib.get("href", "")
+                if href.startswith("http"):
+                    unwrapped = unwrap_alert_url(urllib.parse.unquote(href))
                     parsed_host = urllib.parse.urlparse(unwrapped).hostname or ""
                     dom = to_root_domain(parsed_host)
                     if dom:
                         found.add(dom)
-                for match in domain_regex.findall(text):
-                    dom = to_root_domain(match)
-                    if dom:
-                        found.add(dom)
+
+                if elem.text:
+                    text = urllib.parse.unquote(elem.text)
+                    if tag == "link" and text.startswith("http"):
+                        unwrapped = unwrap_alert_url(text)
+                        parsed_host = urllib.parse.urlparse(unwrapped).hostname or ""
+                        dom = to_root_domain(parsed_host)
+                        if dom:
+                            found.add(dom)
+                    for match in domain_regex.findall(text):
+                        dom = to_root_domain(match)
+                        if dom:
+                            found.add(dom)
     return found
 
 
