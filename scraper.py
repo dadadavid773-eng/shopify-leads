@@ -8,11 +8,19 @@ import socket
 import time
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 
 TOKEN = os.environ["TELEGRAM_TOKEN"].strip()
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"].strip()
 SEEN_FILE = "seen_domains.txt"
+
+# Comma-separated Google Alert RSS feed URLs (optional)
+GOOGLE_ALERT_RSS_URLS = [
+    u.strip()
+    for u in os.environ.get("GOOGLE_ALERT_RSS_URLS", "").split(",")
+    if u.strip()
+]
 
 # Maximum domain registration age in days (set to 0 to disable age filtering)
 MAX_DOMAIN_AGE_DAYS = int(os.environ.get("MAX_DOMAIN_AGE_DAYS", "40"))
@@ -34,6 +42,7 @@ TARGET_TLDS = (
     ".store",
     ".shop",
 )
+MULTI_PART_TLDS = (".co.uk",)
 HIGH_TRUST_TLDS = (".com", ".co.uk", ".ca", ".au", ".store", ".shop")
 TARGET_CURRENCIES = ("$", "USD", "CAD", "GBP", "£", "EUR", "€", "AUD", "NZD")
 
@@ -64,36 +73,58 @@ def save_seen(seen):
         f.write("\n".join(recent) + "\n")
 
 
-def normalize_domain(raw_name):
-    domain = raw_name.strip().lower().lstrip("*.")
-    if (
-        domain
-        and not domain.endswith(".myshopify.com")
-        and not domain.startswith("www.")
-        and domain.count(".") in (1, 2)
-        and domain.endswith(TARGET_TLDS)
-        and re.match(r"^[a-z0-9-]+(\.[a-z0-9-]+)+$", domain)
-    ):
-        root = domain.split(".")[0]
-        # Skip noisy random/subdomain-like strings or double hyphens
-        if 3 <= len(root) <= 28 and "--" not in root and not root.isdigit():
-            return domain
+def to_root_domain(raw_name):
+    host = raw_name.strip().lower().lstrip("*.")
+    host = host.split("/")[0].split(":")[0].strip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    if not host or host.endswith(".myshopify.com") or not re.match(r"^[a-z0-9.-]+$", host):
+        return None
+
+    parts = [p for p in host.split(".") if p]
+    if len(parts) < 2:
+        return None
+
+    for mp_tld in MULTI_PART_TLDS:
+        mp_parts = mp_tld.lstrip(".").split(".")
+        if len(parts) >= len(mp_parts) + 1 and parts[-len(mp_parts):] == mp_parts:
+            root = f"{parts[-len(mp_parts) - 1]}.{mp_tld.lstrip('.')}"
+            return root if root.endswith(TARGET_TLDS) else None
+
+    root = f"{parts[-2]}.{parts[-1]}"
+    if not root.endswith(TARGET_TLDS):
+        return None
+
+    sld = parts[-2]
+    if 3 <= len(sld) <= 28 and "--" not in sld and not sld.isdigit():
+        return root
     return None
 
 
-def fetch_json_with_retry(url, timeout=30, retries=1):
+def fetch_text_with_retry(url, timeout=30, retries=1):
     headers = {"User-Agent": "Mozilla/5.0"}
     for attempt in range(retries + 1):
         try:
             req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8", errors="ignore"))
+                return resp.read().decode("utf-8", errors="ignore")
         except Exception as e:
             if attempt < retries:
                 time.sleep(2 * (attempt + 1))
             else:
                 print(f"Query warning for {url}: {e}")
     return None
+
+
+def fetch_json_with_retry(url, timeout=30, retries=1):
+    raw = fetch_text_with_retry(url, timeout=timeout, retries=retries)
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except Exception as e:
+        print(f"JSON parse warning for {url}: {e}")
+        return None
 
 
 def fetch_from_crtsh():
@@ -109,7 +140,7 @@ def fetch_from_crtsh():
             continue
         for entry in data[:4000]:
             for raw_name in str(entry.get("name_value", "")).splitlines():
-                dom = normalize_domain(raw_name)
+                dom = to_root_domain(raw_name)
                 if dom:
                     found.add(dom)
     return found
@@ -126,7 +157,7 @@ def fetch_from_certspotter():
         if isinstance(data, list):
             for entry in data[:3000]:
                 for raw_name in entry.get("dns_names") or []:
-                    dom = normalize_domain(str(raw_name))
+                    dom = to_root_domain(str(raw_name))
                     if dom:
                         found.add(dom)
     return found
@@ -143,9 +174,40 @@ def fetch_from_ctlogs_fallback():
                     val = entry.get(key)
                     if isinstance(val, str):
                         for line in val.splitlines():
-                            dom = normalize_domain(line)
+                            dom = to_root_domain(line)
                             if dom:
                                 found.add(dom)
+    return found
+
+
+def fetch_from_google_alert_rss():
+    found = set()
+    if not GOOGLE_ALERT_RSS_URLS:
+        return found
+
+    domain_regex = re.compile(r"\b[a-z0-9-]+(?:\.[a-z0-9-]+)+\b", re.IGNORECASE)
+    for feed_url in GOOGLE_ALERT_RSS_URLS:
+        xml_text = fetch_text_with_retry(feed_url, timeout=25, retries=1)
+        if not xml_text:
+            continue
+        try:
+            root_el = ET.fromstring(xml_text)
+        except ET.ParseError:
+            continue
+
+        for elem in root_el.iter():
+            tag = elem.tag.split("}")[-1].lower()
+            if tag in ("link", "title", "description", "summary", "content") and elem.text:
+                text = elem.text
+                if tag == "link" and text.startswith("http"):
+                    parsed_host = urllib.parse.urlparse(text).hostname or ""
+                    dom = to_root_domain(parsed_host)
+                    if dom:
+                        found.add(dom)
+                for match in domain_regex.findall(text):
+                    dom = to_root_domain(match)
+                    if dom:
+                        found.add(dom)
     return found
 
 
@@ -165,13 +227,14 @@ def generate_brand_candidates():
 
 def fetch_candidate_domains():
     candidates = fetch_from_crtsh()
-    if len(candidates) < 150:
+    candidates |= fetch_from_google_alert_rss()
+    if len(candidates) < 200:
         print("Expanding candidates via certspotter.com...")
         candidates |= fetch_from_certspotter()
-    if len(candidates) < 150:
+    if len(candidates) < 200:
         print("Expanding candidates via ctlogs.dev...")
         candidates |= fetch_from_ctlogs_fallback()
-    if len(candidates) < 250:
+    if len(candidates) < 350:
         print("Adding curated brand-style domain candidates...")
         candidates |= generate_brand_candidates()
     return list(candidates)
@@ -242,18 +305,19 @@ def compute_lead_score(domain, lower_html, has_currency, age_days):
 
 
 def inspect_store(domain):
-    if not resolves_dns(domain):
+    root_domain = to_root_domain(domain)
+    if not root_domain or not resolves_dns(root_domain):
         return None
 
     age_days = None
     if MAX_DOMAIN_AGE_DAYS > 0:
-        age_days = get_domain_age_days(domain)
+        age_days = get_domain_age_days(root_domain)
         if age_days is not None and age_days > MAX_DOMAIN_AGE_DAYS:
             return None
 
     try:
         req = urllib.request.Request(
-            f"https://{domain}",
+            f"https://{root_domain}",
             headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
         )
         with urllib.request.urlopen(req, timeout=12) as resp:
@@ -273,7 +337,6 @@ def inspect_store(domain):
             if not any(sig in lower_html for sig in shopify_signals):
                 return None
 
-            # Exclude obvious placeholder / coming-soon pages
             if any(p in lower_html for p in ("coming soon", "under construction", "domain for sale")):
                 return None
 
@@ -289,12 +352,12 @@ def inspect_store(domain):
             currency_label = matched_currency if matched_currency else "USD/$"
 
             title_match = re.search(r"<title[^>]*>(.*?)</title>", html, re.IGNORECASE | re.DOTALL)
-            title = re.sub(r"\s+", " ", title_match.group(1)).strip() if title_match else domain
+            title = re.sub(r"\s+", " ", title_match.group(1)).strip() if title_match else root_domain
 
-            score = compute_lead_score(domain, lower_html, has_currency, age_days)
+            score = compute_lead_score(root_domain, lower_html, has_currency, age_days)
 
             return {
-                "domain": f"https://{domain}",
+                "domain": f"https://{root_domain}",
                 "title": title[:80],
                 "currency_signal": currency_label,
                 "domain_age_days": age_days if age_days is not None else "unknown",
@@ -351,21 +414,31 @@ def send_telegram_csv(rows):
 
 def main():
     seen = load_seen()
-    candidates = [d for d in fetch_candidate_domains() if d not in seen][:MAX_CANDIDATES_PER_RUN]
+    raw_candidates = fetch_candidate_domains()
+    normalized_candidates = []
+    seen_batch = set()
+    for c in raw_candidates:
+        root = to_root_domain(c)
+        if root and root not in seen and root not in seen_batch:
+            seen_batch.add(root)
+            normalized_candidates.append(root)
+            if len(normalized_candidates) >= MAX_CANDIDATES_PER_RUN:
+                break
+
     print(
-        f"Checking {len(candidates)} unseen candidate domains "
+        f"Checking {len(normalized_candidates)} unseen root domains "
         f"(max age: {MAX_DOMAIN_AGE_DAYS} days, cap: {MAX_LEADS_PER_RUN})..."
     )
 
     verified = []
     with ThreadPoolExecutor(max_workers=20) as pool:
-        for result in pool.map(inspect_store, candidates):
+        for result in pool.map(inspect_store, normalized_candidates):
             if result:
                 verified.append(result)
                 if len(verified) >= MAX_LEADS_PER_RUN:
                     break
 
-    for d in candidates:
+    for d in normalized_candidates:
         seen.add(d)
     save_seen(seen)
 
