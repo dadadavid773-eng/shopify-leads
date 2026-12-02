@@ -4,11 +4,13 @@ import json
 import os
 import re
 import socket
+import time
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-TOKEN = os.environ["TELEGRAM_TOKEN"]
-CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
+TOKEN = os.environ["TELEGRAM_TOKEN"].strip()
+CHAT_ID = os.environ["TELEGRAM_CHAT_ID"].strip()
 SEEN_FILE = "seen_domains.txt"
 
 TARGET_TLDS = (
@@ -28,6 +30,12 @@ TARGET_TLDS = (
 )
 TARGET_CURRENCIES = ("$", "USD", "CAD", "GBP", "£", "EUR", "€", "AUD", "NZD")
 
+SEED_KEYWORDS = [
+    "skincare", "glow", "atelier", "studio", "boutique", "cozy", "vibe", "craft",
+    "wellness", "haven", "sol", "ember", "havenly", "nest", "thread", "bloom",
+    "peak", "wave", "pure", "urban", "terra", "nova", "luxe", "kith",
+]
+
 
 def load_seen():
     if not os.path.exists(SEEN_FILE):
@@ -42,64 +50,123 @@ def save_seen(seen):
         f.write("\n".join(recent) + "\n")
 
 
-def fetch_candidate_domains():
+def normalize_domain(raw_name):
+    domain = raw_name.strip().lower().lstrip("*.")
+    if (
+        domain
+        and not domain.endswith(".myshopify.com")
+        and not domain.startswith("www.")
+        and domain.count(".") in (1, 2)
+        and domain.endswith(TARGET_TLDS)
+        and re.match(r"^[a-z0-9.-]+$", domain)
+    ):
+        return domain
+    return None
+
+
+def fetch_json_with_retry(url, timeout=50, retries=2):
+    headers = {"User-Agent": "Mozilla/5.0"}
+    for attempt in range(retries + 1):
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8", errors="ignore"))
+        except Exception as e:
+            if attempt < retries:
+                time.sleep(3 * (attempt + 1))
+            else:
+                print(f"Query warning for {url}: {e}")
+    return None
+
+
+def fetch_from_crtsh():
     queries = [
         "https://crt.sh/?q=%.myshopify.com&output=json",
         "https://crt.sh/?q=%.store&output=json",
         "https://crt.sh/?q=%.shop&output=json",
     ]
-    candidates = set()
-    headers = {"User-Agent": "Mozilla/5.0"}
-
+    found = set()
     for url in queries:
-        try:
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=45) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                for entry in data[:3500]:
-                    raw_names = entry.get("name_value", "").splitlines()
-                    for name in raw_names:
-                        domain = name.strip().lower().lstrip("*.")
-                        if (
-                            domain
-                            and not domain.endswith(".myshopify.com")
-                            and not domain.startswith("www.")
-                            and domain.count(".") in (1, 2)
-                            and domain.endswith(TARGET_TLDS)
-                        ):
-                            candidates.add(domain)
-        except Exception as e:
-            print(f"Query warning for {url}: {e}")
+        data = fetch_json_with_retry(url, timeout=50, retries=2)
+        if not isinstance(data, list):
+            continue
+        for entry in data[:3500]:
+            for raw_name in str(entry.get("name_value", "")).splitlines():
+                dom = normalize_domain(raw_name)
+                if dom:
+                    found.add(dom)
+    return found
 
+
+def fetch_from_ctlogs_fallback():
+    found = set()
+    for q in ("*.store", "*.shop"):
+        url = f"https://ctlogs.dev/search?q={urllib.parse.quote(q)}&output=json"
+        data = fetch_json_with_retry(url, timeout=30, retries=1)
+        if isinstance(data, list):
+            for entry in data[:2500]:
+                for key in ("name_value", "domain", "common_name"):
+                    val = entry.get(key)
+                    if isinstance(val, str):
+                        for line in val.splitlines():
+                            dom = normalize_domain(line)
+                            if dom:
+                                found.add(dom)
+    return found
+
+
+def generate_seed_candidates():
+    seeds = set()
+    for kw in SEED_KEYWORDS:
+        for tld in (".com", ".store", ".shop", ".co.uk", ".ca"):
+            seeds.add(f"{kw}{tld}")
+            seeds.add(f"get{kw}{tld}")
+            seeds.add(f"shop{kw}{tld}")
+    return seeds
+
+
+def fetch_candidate_domains():
+    candidates = fetch_from_crtsh()
+    if len(candidates) < 50:
+        print("crt.sh returned few/no candidates; trying ctlogs.dev fallback...")
+        candidates |= fetch_from_ctlogs_fallback()
+    if len(candidates) < 25:
+        print("CT endpoints limited; adding seed/keyword domain candidates...")
+        candidates |= generate_seed_candidates()
     return list(candidates)
 
 
-def is_shopify_dns(domain):
+def resolves_dns(domain):
     try:
-        ip = socket.gethostbyname(domain)
-        if ip.startswith("23.227.38.") or ip in ("23.227.38.65", "23.227.38.32", "23.227.38.74"):
-            return True
+        socket.gethostbyname(domain)
+        return True
     except Exception:
-        pass
-    return False
+        return False
 
 
 def inspect_store(domain):
-    if not is_shopify_dns(domain):
+    if not resolves_dns(domain):
         return None
     try:
         req = urllib.request.Request(
             f"https://{domain}",
             headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
         )
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=12) as resp:
             final_url = resp.geturl().lower()
             if "/password" in final_url or resp.status != 200:
                 return None
-            html = resp.read(120000).decode("utf-8", errors="ignore")
+            html = resp.read(150000).decode("utf-8", errors="ignore")
             lower_html = html.lower()
 
-            if "shopify" not in lower_html:
+            shopify_signals = (
+                "cdn.shopify.com",
+                "shopify-section",
+                "shopify.theme",
+                "myshopify.com",
+                "shopify",
+            )
+            if not any(sig in lower_html for sig in shopify_signals):
                 return None
 
             is_english = bool(re.search(r'<html[^>]+lang=["\']en', lower_html)) or any(
@@ -159,7 +226,7 @@ def main():
     print(f"Checking {len(candidates)} unseen candidate domains...")
 
     verified = []
-    with ThreadPoolExecutor(max_workers=25) as pool:
+    with ThreadPoolExecutor(max_workers=30) as pool:
         for result in pool.map(inspect_store, candidates[:2500]):
             if result:
                 verified.append(result)
