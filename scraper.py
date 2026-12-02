@@ -1,4 +1,5 @@
 import csv
+import datetime as dt
 import io
 import json
 import os
@@ -12,6 +13,9 @@ from concurrent.futures import ThreadPoolExecutor
 TOKEN = os.environ["TELEGRAM_TOKEN"].strip()
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"].strip()
 SEEN_FILE = "seen_domains.txt"
+
+# Filter for domains registered within the last N days (set to 0 to disable age filtering)
+MAX_DOMAIN_AGE_DAYS = int(os.environ.get("MAX_DOMAIN_AGE_DAYS", "40"))
 
 TARGET_TLDS = (
     ".com",
@@ -34,7 +38,16 @@ SEED_KEYWORDS = [
     "skincare", "glow", "atelier", "studio", "boutique", "cozy", "vibe", "craft",
     "wellness", "haven", "sol", "ember", "havenly", "nest", "thread", "bloom",
     "peak", "wave", "pure", "urban", "terra", "nova", "luxe", "kith",
+    "coffee", "matcha", "tea", "roast", "fitness", "gym", "sculpt", "run",
+    "jewelry", "jewel", "gold", "silver", "pet", "paw", "pup", "cat",
+    "home", "decor", "living", "room", "beauty", "lash", "brow", "hair",
+    "gear", "pack", "trail", "camp", "baby", "kid", "toy", "play",
+    "kitchen", "brew", "bake", "table", "art", "print", "poster", "frame",
 ]
+
+SEED_PREFIXES = ("", "get", "shop", "try", "my", "the", "wear", "use")
+SEED_SUFFIXES = ("", "hq", "co", "lab", "club", "shop", "store")
+SEED_TLDS = (".com", ".store", ".shop", ".co.uk", ".ca", ".au")
 
 
 def load_seen():
@@ -64,7 +77,7 @@ def normalize_domain(raw_name):
     return None
 
 
-def fetch_json_with_retry(url, timeout=50, retries=2):
+def fetch_json_with_retry(url, timeout=35, retries=2):
     headers = {"User-Agent": "Mozilla/5.0"}
     for attempt in range(retries + 1):
         try:
@@ -73,7 +86,7 @@ def fetch_json_with_retry(url, timeout=50, retries=2):
                 return json.loads(resp.read().decode("utf-8", errors="ignore"))
         except Exception as e:
             if attempt < retries:
-                time.sleep(3 * (attempt + 1))
+                time.sleep(2 * (attempt + 1))
             else:
                 print(f"Query warning for {url}: {e}")
     return None
@@ -87,7 +100,7 @@ def fetch_from_crtsh():
     ]
     found = set()
     for url in queries:
-        data = fetch_json_with_retry(url, timeout=50, retries=2)
+        data = fetch_json_with_retry(url, timeout=35, retries=1)
         if not isinstance(data, list):
             continue
         for entry in data[:3500]:
@@ -98,11 +111,26 @@ def fetch_from_crtsh():
     return found
 
 
+def fetch_from_certspotter():
+    found = set()
+    for domain_root in ("store", "shop"):
+        url = f"https://api.certspotter.com/v1/issuances?domain={urllib.parse.quote(domain_root)}&include_subdomains=true&expand=dns_names"
+        data = fetch_json_with_retry(url, timeout=25, retries=1)
+        if isinstance(data, list):
+            for entry in data[:2500]:
+                dns_names = entry.get("dns_names") or []
+                for raw_name in dns_names:
+                    dom = normalize_domain(str(raw_name))
+                    if dom:
+                        found.add(dom)
+    return found
+
+
 def fetch_from_ctlogs_fallback():
     found = set()
-    for q in ("*.store", "*.shop"):
+    for q in ("*.store", "*.shop", "*.com"):
         url = f"https://ctlogs.dev/search?q={urllib.parse.quote(q)}&output=json"
-        data = fetch_json_with_retry(url, timeout=30, retries=1)
+        data = fetch_json_with_retry(url, timeout=25, retries=1)
         if isinstance(data, list):
             for entry in data[:2500]:
                 for key in ("name_value", "domain", "common_name"):
@@ -118,22 +146,68 @@ def fetch_from_ctlogs_fallback():
 def generate_seed_candidates():
     seeds = set()
     for kw in SEED_KEYWORDS:
-        for tld in (".com", ".store", ".shop", ".co.uk", ".ca"):
-            seeds.add(f"{kw}{tld}")
-            seeds.add(f"get{kw}{tld}")
-            seeds.add(f"shop{kw}{tld}")
+        for pre in SEED_PREFIXES:
+            for suf in SEED_SUFFIXES:
+                base = f"{pre}{kw}{suf}"
+                if not base or len(base) > 45:
+                    continue
+                for tld in SEED_TLDS:
+                    seeds.add(f"{base}{tld}")
     return seeds
 
 
 def fetch_candidate_domains():
     candidates = fetch_from_crtsh()
-    if len(candidates) < 50:
-        print("crt.sh returned few/no candidates; trying ctlogs.dev fallback...")
+    if len(candidates) < 100:
+        print("crt.sh returned few/no candidates; trying certspotter.com...")
+        candidates |= fetch_from_certspotter()
+    if len(candidates) < 100:
+        print("Trying ctlogs.dev fallback...")
         candidates |= fetch_from_ctlogs_fallback()
-    if len(candidates) < 25:
-        print("CT endpoints limited; adding seed/keyword domain candidates...")
+    if len(candidates) < 150:
+        print("Adding expanded seed/keyword domain candidates...")
         candidates |= generate_seed_candidates()
     return list(candidates)
+
+
+def parse_rdap_registration_date(data):
+    if not isinstance(data, dict):
+        return None
+    for event in data.get("events") or []:
+        if not isinstance(event, dict):
+            continue
+        action = str(event.get("eventAction", "")).lower()
+        date_str = str(event.get("eventDate", "")).strip()
+        if action in ("registration", "creation") and date_str:
+            clean = date_str.replace("Z", "+00:00")
+            try:
+                parsed = dt.datetime.fromisoformat(clean)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=dt.timezone.utc)
+                return parsed.astimezone(dt.timezone.utc)
+            except ValueError:
+                try:
+                    parsed = dt.datetime.strptime(date_str[:10], "%Y-%m-%d").replace(
+                        tzinfo=dt.timezone.utc
+                    )
+                    return parsed
+                except ValueError:
+                    continue
+    return None
+
+
+def get_domain_age_days(domain):
+    endpoints = [f"https://rdap.org/domain/{urllib.parse.quote(domain)}"]
+    if domain.endswith(".com") or domain.endswith(".net"):
+        endpoints.insert(0, f"https://rdap.verisign.com/com/v1/domain/{urllib.parse.quote(domain)}")
+
+    for url in endpoints:
+        data = fetch_json_with_retry(url, timeout=10, retries=0)
+        reg_dt = parse_rdap_registration_date(data)
+        if reg_dt:
+            now = dt.datetime.now(dt.timezone.utc)
+            return max(0, (now - reg_dt).days)
+    return None
 
 
 def resolves_dns(domain):
@@ -147,6 +221,13 @@ def resolves_dns(domain):
 def inspect_store(domain):
     if not resolves_dns(domain):
         return None
+
+    age_days = None
+    if MAX_DOMAIN_AGE_DAYS > 0:
+        age_days = get_domain_age_days(domain)
+        if age_days is not None and age_days > MAX_DOMAIN_AGE_DAYS:
+            return None
+
     try:
         req = urllib.request.Request(
             f"https://{domain}",
@@ -183,6 +264,8 @@ def inspect_store(domain):
                 "domain": f"https://{domain}",
                 "title": title[:80],
                 "currency_signal": currency_found,
+                "domain_age_days": age_days if age_days is not None else "unknown",
+                "found_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
             }
     except Exception:
         return None
@@ -194,7 +277,10 @@ def send_telegram_csv(rows):
         return
 
     buf = io.StringIO()
-    writer = csv.DictWriter(buf, fieldnames=["domain", "title", "currency_signal"])
+    writer = csv.DictWriter(
+        buf,
+        fieldnames=["domain", "title", "currency_signal", "domain_age_days", "found_at_utc"],
+    )
     writer.writeheader()
     writer.writerows(rows)
     csv_bytes = buf.getvalue().encode("utf-8")
@@ -223,22 +309,8 @@ def send_telegram_csv(rows):
 def main():
     seen = load_seen()
     candidates = [d for d in fetch_candidate_domains() if d not in seen]
-    print(f"Checking {len(candidates)} unseen candidate domains...")
+    print(f"Checking {len(candidates)} unseen candidate domains (max age: {MAX_DOMAIN_AGE_DAYS} days)...")
 
     verified = []
-    with ThreadPoolExecutor(max_workers=30) as pool:
-        for result in pool.map(inspect_store, candidates[:2500]):
-            if result:
-                verified.append(result)
-                if len(verified) >= 500:
-                    break
-
-    for d in candidates[:2500]:
-        seen.add(d)
-    save_seen(seen)
-
-    send_telegram_csv(verified)
-
-
-if __name__ == "__main__":
-    main()
+    with ThreadPoolExecutor(max_workers=20) as pool:
+        for result in pool.map(inspect_store, candidates[:200
